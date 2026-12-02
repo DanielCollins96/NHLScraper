@@ -1,5 +1,6 @@
 import hashlib
 import html
+import json
 import logging
 import re
 import asyncio
@@ -17,6 +18,33 @@ try:
     from curl_cffi import requests as cf_requests
 except ModuleNotFoundError:
     import requests as cf_requests
+
+
+class PuckPediaError(RuntimeError):
+    status_code: Optional[int] = None
+
+
+class PuckPediaNotFound(PuckPediaError):
+    """The slug has no PuckPedia page (HTTP 404)."""
+
+    status_code = 404
+
+
+class PuckPediaBlocked(PuckPediaError):
+    """Cloudflare challenge or rate limit. Not the player's fault; stop and retry later."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+_LD_JSON_RE = re.compile(
+    r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL,
+)
+_EP_META_RE = re.compile(r'<meta\s+name="puckpedia:ep"\s+content="(\d+)"', re.IGNORECASE)
+_TEAM_LINK_RE = re.compile(r'href="(?:https://puckpedia\.com)?/team/([a-z0-9-]+)"')
+_PLAYER_LINK_RE = re.compile(r'href="(?:https://puckpedia\.com)?/player/([a-z0-9-]+)"')
 
 
 class _VisibleTextParser(HTMLParser):
@@ -135,10 +163,14 @@ class PuckPediaScraper:
                 continue
 
             if response.status_code == 403 and "Just a moment" in response.text:
-                raise RuntimeError(
+                raise PuckPediaBlocked(
                     "PuckPedia returned a Cloudflare challenge. Use a permitted environment, "
-                    "PuckPedia's data API, or pass saved HTML/text to parse_player_page()."
+                    "PuckPedia's data API, or pass saved HTML/text to parse_player_page().",
+                    status_code=403,
                 )
+
+            if response.status_code == 404:
+                raise PuckPediaNotFound(f"No PuckPedia page at {url}")
 
             if response.status_code in self.retry_statuses and attempt <= self.max_retries:
                 retry_after = response.headers.get("Retry-After")
@@ -146,10 +178,76 @@ class PuckPediaScraper:
                 sleep(delay + uniform(0, 0.5))
                 continue
 
+            if response.status_code == 429:
+                raise PuckPediaBlocked(f"PuckPedia rate limited {url} after {self.max_retries} retries", status_code=429)
+
             response.raise_for_status()
             return response.text
 
         raise last_error or RuntimeError(f"Failed to fetch {url}")
+
+    def player_directory(self, seed_team: str = "minnesota-wild", max_workers: int = 4) -> List[str]:
+        """
+        Every player slug linked from the 32 team pages (roster, reserve list, prospects).
+
+        PuckPedia slugs do not always follow the NHL name ("matthew-boldy",
+        "joel-erikssonek"), so this is the fallback when a name-derived slug 404s.
+        """
+        seed = self.fetch_player_page(f"https://puckpedia.com/team/{seed_team}")
+        teams = sorted(set(_TEAM_LINK_RE.findall(seed)))
+        slugs = set(_PLAYER_LINK_RE.findall(seed))
+
+        def fetch_team(team: str) -> str:
+            try:
+                return self.fetch_player_page(f"https://puckpedia.com/team/{team}")
+            except PuckPediaBlocked:
+                raise
+            except Exception as exc:
+                self.logger.warning("Could not read PuckPedia team page %s: %s", team, exc)
+                return ""
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for page in pool.map(fetch_team, [team for team in teams if team != seed_team]):
+                slugs.update(_PLAYER_LINK_RE.findall(page))
+
+        self.logger.info("PuckPedia slug directory: %s players from %s team pages", len(slugs), len(teams))
+        return sorted(slugs)
+
+    def parse_identity(self, page: str) -> Dict[str, Any]:
+        """Read the player bio PuckPedia embeds as schema.org JSON-LD, used to verify slug matches."""
+        identity: Dict[str, Any] = {
+            "name": None,
+            "birth_date": None,
+            "team": None,
+            "position": None,
+            "ep_id": None,
+        }
+        ep_match = _EP_META_RE.search(page or "")
+        if ep_match:
+            identity["ep_id"] = ep_match.group(1)
+
+        for match in _LD_JSON_RE.finditer(page or ""):
+            try:
+                payload = json.loads(match.group(1))
+            except ValueError:
+                continue
+            for node in payload if isinstance(payload, list) else [payload]:
+                if not isinstance(node, dict):
+                    continue
+                role = node.get("member") if node.get("@type") == "SportsTeam" else None
+                person = role.get("member") if isinstance(role, dict) else None
+                if node.get("@type") == "Person":
+                    person = node
+                if not isinstance(person, dict):
+                    continue
+                identity["name"] = person.get("name")
+                identity["birth_date"] = person.get("birthDate")
+                if node.get("@type") == "SportsTeam":
+                    identity["team"] = node.get("name")
+                    identity["position"] = role.get("roleName")
+                return identity
+
+        return identity
 
     def read_player_page_file(self, path: str) -> str:
         with open(path, "r", encoding="utf-8") as file:
@@ -242,8 +340,51 @@ class PuckPediaScraper:
             return False
         return True
 
-    def contract_id(self, player_id: Union[int, str], start_season: Optional[str], end_season: Optional[str], index: int) -> str:
-        raw = f"puckpedia:{player_id}:{start_season or ''}:{end_season or ''}:{index}"
+    def status_block(self, lines: List[str], label: str, start: int, end: int) -> Dict[str, Any]:
+        """
+        Parse "Signing Status" / "Expiry Status" blocks.
+
+        PuckPedia renders them as separate lines, e.g.
+        ["Expiry", "Status", "UFA", "2028", "age 31"] or ["Signing", "Status", "NA", "age 18"].
+        The older single-line form ("Expiry Status UFA") is still accepted.
+        """
+        result: Dict[str, Any] = {"status": None, "year": None, "age": None}
+        cursor = None
+        for idx in range(start, end - 1):
+            if lines[idx] == label and lines[idx + 1] == "Status":
+                cursor = idx + 2
+                break
+        if cursor is None:
+            single = self.find_line(lines, f"{label} Status", start, end)
+            if single is None:
+                return result
+            inline = lines[single][len(label) + len(" Status"):].strip()
+            if inline:
+                result["status"] = inline.split()[0]
+                cursor = single + 1
+            else:
+                cursor = single + 1
+
+        if result["status"] is None and cursor < end:
+            result["status"] = lines[cursor]
+            cursor += 1
+
+        for line in lines[cursor:min(cursor + 2, end)]:
+            if re.fullmatch(r"\d{4}", line):
+                result["year"] = int(line)
+            elif re.fullmatch(r"age \d+", line, re.IGNORECASE):
+                result["age"] = int(line.split()[1])
+
+        return result
+
+    def contract_id(self, player_id: Union[int, str], start_season: Optional[str], end_season: Optional[str], ordinal: int = 0) -> str:
+        """
+        Stable id from player + season window, so reordering or new contracts on the page
+        do not change existing ids. `ordinal` only separates two contracts with the same window.
+        """
+        raw = f"puckpedia:{player_id}:{start_season or ''}:{end_season or ''}"
+        if ordinal:
+            raw += f":{ordinal}"
         digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
         return f"puckpedia-{player_id}-{digest}"
 
@@ -334,7 +475,7 @@ class PuckPediaScraper:
     ) -> Dict[str, pd.DataFrame]:
         lines = self.normalize_lines(page)
         if "Just a moment" in "\n".join(lines[:30]):
-            raise RuntimeError("Cannot parse Cloudflare challenge page as PuckPedia player data")
+            raise PuckPediaBlocked("Cannot parse Cloudflare challenge page as PuckPedia player data", status_code=403)
 
         source_url = source_url or self.player_url(slug)
         scraped_at = datetime.utcnow().isoformat()
@@ -351,6 +492,7 @@ class PuckPediaScraper:
         signing_indexes = [idx for idx, line in enumerate(lines) if line == "Signing Details"]
         contracts = []
         season_rows = []
+        window_counts: Dict[tuple, int] = {}
 
         for contract_index, start_idx in enumerate(signing_indexes):
             end_idx = signing_indexes[contract_index + 1] if contract_index + 1 < len(signing_indexes) else len(lines)
@@ -367,9 +509,18 @@ class PuckPediaScraper:
                     if offset + 2 < len(block) and block[offset + 1].lower() == "to":
                         raw_end_season = block[offset + 2]
                         end_season = self.season_id(raw_end_season)
+                    else:
+                        # One-year deals show a single season with no "to <end>".
+                        raw_end_season = raw_start_season
+                        end_season = start_season
                     break
 
-            contract_id = self.contract_id(player_id, raw_start_season, raw_end_season, contract_index)
+            window = (start_season, end_season)
+            ordinal = window_counts.get(window, 0)
+            window_counts[window] = ordinal + 1
+            contract_id = self.contract_id(player_id, start_season, end_season, ordinal)
+            signing = self.status_block(lines, "Signing", start_idx, end_idx)
+            expiry = self.status_block(lines, "Expiry", start_idx, end_idx)
             contracts.append({
                 "contract_id": contract_id,
                 "playerId": int(player_id),
@@ -383,11 +534,11 @@ class PuckPediaScraper:
                 "total_value": self.money_after_label(lines, "Total Value", start_idx, end_idx),
                 "cap_hit": self.money_after_label(lines, "Cap Hit", start_idx, end_idx),
                 "aav": self.money_after_label(lines, "AAV", start_idx, end_idx),
-                "signing_status": self.value_after_label(lines, "Signing Status", start_idx, end_idx),
-                "expiry_status": self.value_after_label(lines, "Expiry Status", start_idx, end_idx),
-                "expiry_year": self.int_after_label(lines, "Expiry Status", start_idx, end_idx),
-                "expiry_age": None,
-                "signing_age": self.int_after_label(lines, "Signing Status", start_idx, end_idx),
+                "signing_status": signing["status"],
+                "expiry_status": expiry["status"],
+                "expiry_year": expiry["year"],
+                "expiry_age": expiry["age"],
+                "signing_age": signing["age"],
                 "signing_gm": self.value_after_label(lines, "Signing GM", start_idx, end_idx),
                 "signing_agent": self.value_after_label(lines, "Signing Agent", start_idx, end_idx),
                 "qualifying_offer": self.money_after_label(lines, "Qualifying Offer", start_idx, end_idx),
